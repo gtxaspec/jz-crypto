@@ -294,6 +294,19 @@ static void sw_decrypt_block(const uint32_t *rk, int nr,
  */
 static int hw_fd = -1;
 
+/*
+ * Observability: count HW CBC ops and total bytes, emit a stderr line every
+ * AES_ALT_STATS_EVERY ops. Keeps output low (~once every few seconds of
+ * active streaming) but confirms the HW is actually being hit. Disable by
+ * setting AES_ALT_STATS_EVERY to 0 at build time.
+ */
+#ifndef AES_ALT_STATS_EVERY
+#define AES_ALT_STATS_EVERY 1000
+#endif
+static unsigned long hw_ops_total;
+static unsigned long hw_bytes_total;
+static unsigned long hw_ops_since_report;
+
 static int hw_get_fd(void)
 {
     if (hw_fd >= 0)
@@ -307,8 +320,24 @@ static int hw_get_fd(void)
         fprintf(stderr, "aes_alt: /dev/aes not available, using software AES\n");
         return -1;
     }
-    fprintf(stderr, "aes_alt: using hardware AES engine\n");
+    fprintf(stderr, "aes_alt: using hardware AES engine (/dev/aes fd=%d)\n", hw_fd);
     return hw_fd;
+}
+
+static void hw_count(unsigned int bytes)
+{
+    hw_ops_total++;
+    hw_bytes_total += bytes;
+#if AES_ALT_STATS_EVERY > 0
+    if (++hw_ops_since_report >= AES_ALT_STATS_EVERY) {
+        fprintf(stderr,
+                "aes_alt: %lu HW CBC ops, %lu.%02lu MB through engine\n",
+                hw_ops_total,
+                hw_bytes_total / (1024UL * 1024UL),
+                (hw_bytes_total % (1024UL * 1024UL)) * 100UL / (1024UL * 1024UL));
+        hw_ops_since_report = 0;
+    }
+#endif
 }
 
 static int hw_cbc(const uint32_t hw_key[4],
@@ -346,6 +375,8 @@ static int hw_cbc(const uint32_t hw_key[4],
         return -1;
     if (p.donelen != length)
         return -1;
+
+    hw_count((unsigned int)length);
 
     /* Update IV: last ciphertext block (CBC convention) */
     if (mode == MBEDTLS_AES_ENCRYPT)
