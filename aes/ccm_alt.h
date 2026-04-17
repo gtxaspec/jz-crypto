@@ -10,8 +10,14 @@
 #define MBEDTLS_CCM_ALT_H
 
 #include <stdint.h>
+#include "mbedtls/aes.h"
 
 typedef struct mbedtls_ccm_context {
+    /* Software AES context — used for small records where the ioctl
+     * round-trip is more expensive than just computing the AES in CPU,
+     * and for the single-block Ctr_0 encryption. */
+    mbedtls_aes_context aes_sw;
+
     /* Raw AES key packed as big-endian 32-bit words, the layout the
      * jz-aes driver writes into AES_ASKY. 8 words covers AES-256. */
     uint32_t hw_key[8];

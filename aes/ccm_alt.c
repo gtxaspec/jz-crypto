@@ -28,6 +28,7 @@
  */
 
 #include "mbedtls/ccm.h"
+#include "mbedtls/aes.h"
 #include "mbedtls/error.h"
 #include "mbedtls/platform_util.h"
 
@@ -61,6 +62,22 @@ struct jz_aes_para {
     unsigned int flags;
 };
 
+/*
+ * HW ioctl threshold. Below this size, we stay entirely in software —
+ * the syscall + DMA-sync round-trip (~30us on T20) dwarfs the actual
+ * AES compute for tiny ops. Measured breakeven is around 256-512 bytes;
+ * pick 512 as a conservative default.
+ *
+ * RTSPS video streams have bimodal record sizes: lots of small RTP
+ * packets (~60-300B for audio/control) plus a few large records per
+ * frame (~1.4 KB per MTU chunk, up to 16 KB for keyframes). Staying
+ * software-only for the small ones eliminates the syscall storm that
+ * was burning 36% sys CPU.
+ */
+#ifndef CCM_ALT_HW_MIN_SIZE
+#define CCM_ALT_HW_MIN_SIZE 512
+#endif
+
 /* Stats — same format as aes_alt.c for consistency in logs. */
 #ifndef CCM_ALT_STATS_EVERY
 #define CCM_ALT_STATS_EVERY 500
@@ -68,6 +85,7 @@ struct jz_aes_para {
 static unsigned long ccm_ops_total;
 static unsigned long ccm_bytes_total;
 static unsigned long ccm_ops_since_report;
+static unsigned long ccm_sw_small;	/* records below threshold */
 
 /*
  * Global /dev/aes fd — shared with aes_alt.c's instance via a late-open
@@ -97,10 +115,12 @@ static void ccm_stats(unsigned int bytes)
 #if CCM_ALT_STATS_EVERY > 0
     if (++ccm_ops_since_report >= CCM_ALT_STATS_EVERY) {
         fprintf(stderr,
-                "ccm_alt: %lu HW ops, %lu.%02lu MB through engine\n",
+                "ccm_alt: %lu HW ops, %lu.%02lu MB through engine, "
+                "%lu SW small-record bypasses\n",
                 ccm_ops_total,
                 ccm_bytes_total / (1024UL * 1024UL),
-                (ccm_bytes_total % (1024UL * 1024UL)) * 100UL / (1024UL * 1024UL));
+                (ccm_bytes_total % (1024UL * 1024UL)) * 100UL / (1024UL * 1024UL),
+                ccm_sw_small);
         ccm_ops_since_report = 0;
     }
 #endif
@@ -208,16 +228,63 @@ static int hw_ecb_bulk(int fd, const uint32_t key[8], int keybits,
     return 0;
 }
 
+/* ── Software fallback primitives (reached when record is too small to
+ *    justify an ioctl, or for the single-block Ctr_0 encryption).
+ *    All use mbedtls_aes_crypt_ecb, which aes_alt provides as an
+ *    optimized software path for single-block ops. ───────────────── */
+
+/*
+ * Software CBC-MAC: Y_0 = 0, Y_{i+1} = AES_K(Y_i XOR X_i)
+ * Output = Y_n (the last Y).
+ */
+static int sw_cbc_mac(mbedtls_aes_context *aes,
+                      const unsigned char *input, size_t input_len,
+                      unsigned char mac_out[16])
+{
+    unsigned char y[16] = {0};
+    size_t i, off;
+    int ret;
+
+    if (input_len == 0 || input_len % 16 != 0) return -1;
+    for (off = 0; off < input_len; off += 16) {
+        for (i = 0; i < 16; i++) y[i] ^= input[off + i];
+        ret = mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT, y, y);
+        if (ret != 0) return ret;
+    }
+    memcpy(mac_out, y, 16);
+    return 0;
+}
+
+/*
+ * Software bulk-ECB: encrypt an array of 16-byte counter blocks. Used
+ * for small CTR streams where ioctl overhead would dominate.
+ */
+static int sw_ecb_bulk(mbedtls_aes_context *aes,
+                       const unsigned char *in, size_t n_blocks,
+                       unsigned char *out)
+{
+    size_t i;
+    int ret;
+    for (i = 0; i < n_blocks; i++) {
+        ret = mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT,
+                                    in + i * 16, out + i * 16);
+        if (ret != 0) return ret;
+    }
+    return 0;
+}
+
 /* ── mbedtls public API ──────────────────────────────────────────── */
 
 void mbedtls_ccm_init(mbedtls_ccm_context *ctx)
 {
     memset(ctx, 0, sizeof(*ctx));
+    mbedtls_aes_init(&ctx->aes_sw);
 }
 
 void mbedtls_ccm_free(mbedtls_ccm_context *ctx)
 {
     if (!ctx) return;
+    mbedtls_aes_free(&ctx->aes_sw);
     mbedtls_platform_zeroize(ctx, sizeof(*ctx));
 }
 
@@ -226,14 +293,20 @@ int mbedtls_ccm_setkey(mbedtls_ccm_context *ctx,
                        const unsigned char *key,
                        unsigned int keybits)
 {
-    int nwords;
+    int nwords, ret;
 
     if (cipher != MBEDTLS_CIPHER_ID_AES)
         return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (keybits_to_nwords((int)keybits, &nwords) != 0)
         return MBEDTLS_ERR_CCM_BAD_INPUT;
 
+    /* Packed BE words for the HW path. */
     pack_key(key, nwords, ctx->hw_key);
+
+    /* Software expansion for the under-threshold path + Ctr_0. */
+    ret = mbedtls_aes_setkey_enc(&ctx->aes_sw, key, keybits);
+    if (ret != 0) return ret;
+
     ctx->keybits  = (int)keybits;
     ctx->have_key = 1;
     return 0;
@@ -359,60 +432,73 @@ int mbedtls_ccm_encrypt_and_tag(mbedtls_ccm_context *ctx, size_t length,
                                 const unsigned char *input, unsigned char *output,
                                 unsigned char *tag, size_t tag_len)
 {
-    unsigned char mac[16], ctr0_enc[16];
+    unsigned char mac[16], ctr0_enc[16], s0[16];
     unsigned char *mac_buf = NULL, *ctr_blocks = NULL, *ks = NULL;
     size_t mac_len, n_ctr;
-
-    int fd, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
+    int use_hw, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
     size_t i;
 
     if (!ctx->have_key) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (iv_len < 7 || iv_len > 13) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (tag_len < 4 || tag_len > 16 || (tag_len & 1)) return MBEDTLS_ERR_CCM_BAD_INPUT;
-    if (ad_len >= 0xff00) return MBEDTLS_ERR_CCM_BAD_INPUT;  /* simplification */
+    if (ad_len >= 0xff00) return MBEDTLS_ERR_CCM_BAD_INPUT;
 
-    fd = ccm_hw_fd_get();
-    if (fd < 0) return MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED;
+    /* Dispatch: small records stay in CPU entirely; larger records go
+     * through /dev/aes. Threshold is driven by ioctl round-trip cost
+     * vs software AES — for T20 ~512 bytes is the empirical breakeven.
+     * Ctr_0 (single block) is always SW: no record size justifies
+     * the ioctl for 16 bytes. */
+    use_hw = ((int)length >= CCM_ALT_HW_MIN_SIZE) && ccm_hw_fd_get() >= 0;
 
-
-
-    /* Step 1-2: build MAC input, run CBC-MAC in one HW call */
+    /* Step 1-2: build MAC input, run CBC-MAC (HW or SW) */
     mac_len = 16 + ((2 + ad_len + 15) & ~15) + ((length + 15) & ~15);
     if (ad_len == 0) mac_len -= ((2 + ad_len + 15) & ~15);
-    mac_buf = calloc(1, mac_len + 32);    /* overhead slack */
+    mac_buf = calloc(1, mac_len + 32);
     if (!mac_buf) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-
     mac_len = build_mac_input(mac_buf, iv, iv_len, ad, ad_len,
                               input, length, tag_len);
-    if (hw_cbc_mac(fd, ctx->hw_key, ctx->keybits, mac_buf, mac_len, mac) != 0) {
-        ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+    if (use_hw) {
+        if (hw_cbc_mac(ccm_hw_fd, ctx->hw_key, ctx->keybits,
+                       mac_buf, mac_len, mac) != 0) {
+            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+        }
+    } else {
+        if (sw_cbc_mac(&ctx->aes_sw, mac_buf, mac_len, mac) != 0) {
+            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+        }
+        if ((int)length < CCM_ALT_HW_MIN_SIZE)
+            ccm_sw_small++;
     }
 
-    /* Step 3: build counter blocks, bulk-encrypt via HW ECB */
+    /* Step 3: counter stream */
     n_ctr = (length + 15) / 16;
     if (n_ctr > 0) {
         ctr_blocks = malloc(n_ctr * 16);
         ks         = malloc(n_ctr * 16);
         if (!ctr_blocks || !ks) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
         (void)build_ctr_blocks(ctr_blocks, iv, iv_len, length);
-        if (hw_ecb_bulk(fd, ctx->hw_key, ctx->keybits, ctr_blocks, n_ctr, ks) != 0) {
-            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+        if (use_hw) {
+            if (hw_ecb_bulk(ccm_hw_fd, ctx->hw_key, ctx->keybits,
+                            ctr_blocks, n_ctr, ks) != 0) {
+                ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+            }
+        } else {
+            if (sw_ecb_bulk(&ctx->aes_sw, ctr_blocks, n_ctr, ks) != 0) {
+                ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+            }
         }
-        /* Step 4: XOR keystream with plaintext */
         for (i = 0; i < length; i++)
             output[i] = input[i] ^ ks[i];
     }
 
-    /* Step 5: encrypt tag via Ctr_0 */
+    /* Step 5: Ctr_0 (always SW, single block) */
     build_ctr0(ctr0_enc, iv, iv_len);
-    {
-        unsigned char s0[16];
-        if (hw_ecb_bulk(fd, ctx->hw_key, ctx->keybits, ctr0_enc, 1, s0) != 0) {
-            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
-        }
-        for (i = 0; i < tag_len; i++)
-            tag[i] = mac[i] ^ s0[i];
+    if (mbedtls_aes_crypt_ecb(&ctx->aes_sw, MBEDTLS_AES_ENCRYPT,
+                              ctr0_enc, s0) != 0) {
+        ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
     }
+    for (i = 0; i < tag_len; i++)
+        tag[i] = mac[i] ^ s0[i];
 
     ret = 0;
 out:
@@ -420,6 +506,7 @@ out:
     free(ctr_blocks);
     free(ks);
     mbedtls_platform_zeroize(mac, sizeof(mac));
+    mbedtls_platform_zeroize(s0, sizeof(s0));
     
     return ret;
 }
@@ -430,11 +517,10 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
                              const unsigned char *input, unsigned char *output,
                              const unsigned char *tag, size_t tag_len)
 {
-    unsigned char mac[16], ctr0_enc[16], expected_tag[16];
+    unsigned char mac[16], ctr0_enc[16], expected_tag[16], s0[16];
     unsigned char *mac_buf = NULL, *ctr_blocks = NULL, *ks = NULL;
     size_t mac_len, n_ctr;
-
-    int fd, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
+    int use_hw, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
     size_t i;
     unsigned char diff;
 
@@ -443,10 +529,7 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
     if (tag_len < 4 || tag_len > 16 || (tag_len & 1)) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (ad_len >= 0xff00) return MBEDTLS_ERR_CCM_BAD_INPUT;
 
-    fd = ccm_hw_fd_get();
-    if (fd < 0) return MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED;
-
-
+    use_hw = ((int)length >= CCM_ALT_HW_MIN_SIZE) && ccm_hw_fd_get() >= 0;
 
     /* Decrypt ciphertext with the counter stream first */
     n_ctr = (length + 15) / 16;
@@ -455,8 +538,15 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
         ks         = malloc(n_ctr * 16);
         if (!ctr_blocks || !ks) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
         (void)build_ctr_blocks(ctr_blocks, iv, iv_len, length);
-        if (hw_ecb_bulk(fd, ctx->hw_key, ctx->keybits, ctr_blocks, n_ctr, ks) != 0) {
-            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+        if (use_hw) {
+            if (hw_ecb_bulk(ccm_hw_fd, ctx->hw_key, ctx->keybits,
+                            ctr_blocks, n_ctr, ks) != 0) {
+                ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+            }
+        } else {
+            if (sw_ecb_bulk(&ctx->aes_sw, ctr_blocks, n_ctr, ks) != 0) {
+                ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+            }
         }
         for (i = 0; i < length; i++)
             output[i] = input[i] ^ ks[i];
@@ -467,23 +557,29 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
     if (ad_len == 0) mac_len -= ((2 + ad_len + 15) & ~15);
     mac_buf = calloc(1, mac_len + 32);
     if (!mac_buf) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-
     mac_len = build_mac_input(mac_buf, iv, iv_len, ad, ad_len,
                               output, length, tag_len);
-    if (hw_cbc_mac(fd, ctx->hw_key, ctx->keybits, mac_buf, mac_len, mac) != 0) {
-        ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
-    }
-
-    /* Encrypt the MAC with Ctr_0, compare constant-time with received tag */
-    build_ctr0(ctr0_enc, iv, iv_len);
-    {
-        unsigned char s0[16];
-        if (hw_ecb_bulk(fd, ctx->hw_key, ctx->keybits, ctr0_enc, 1, s0) != 0) {
+    if (use_hw) {
+        if (hw_cbc_mac(ccm_hw_fd, ctx->hw_key, ctx->keybits,
+                       mac_buf, mac_len, mac) != 0) {
             ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
         }
-        for (i = 0; i < tag_len; i++)
-            expected_tag[i] = mac[i] ^ s0[i];
+    } else {
+        if (sw_cbc_mac(&ctx->aes_sw, mac_buf, mac_len, mac) != 0) {
+            ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+        }
+        if ((int)length < CCM_ALT_HW_MIN_SIZE)
+            ccm_sw_small++;
     }
+
+    /* Encrypt the MAC with Ctr_0 (SW, single block) */
+    build_ctr0(ctr0_enc, iv, iv_len);
+    if (mbedtls_aes_crypt_ecb(&ctx->aes_sw, MBEDTLS_AES_ENCRYPT,
+                              ctr0_enc, s0) != 0) {
+        ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
+    }
+    for (i = 0; i < tag_len; i++)
+        expected_tag[i] = mac[i] ^ s0[i];
 
     diff = 0;
     for (i = 0; i < tag_len; i++)

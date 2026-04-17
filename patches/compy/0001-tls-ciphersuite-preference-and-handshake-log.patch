@@ -1,0 +1,109 @@
+diff --git a/src/crypto/mbedtls.c b/src/crypto/mbedtls.c
+index 3388577..a43f4c4 100644
+--- a/src/crypto/mbedtls.c
++++ b/src/crypto/mbedtls.c
+@@ -104,6 +104,87 @@ mbed_ctx_new(const char *cert_path, const char *key_path) {
+         goto fail;
+     }
+ 
++    /*
++     * Ciphersuite preference — CCM first, then GCM, CBC as fallback.
++     *
++     * On platforms without hardware AES-GCM/GHASH acceleration (all
++     * Ingenic T-series), the AES-CCM family is the cheapest TLS cipher
++     * because the whole record — both bulk cipher AND authentication
++     * MAC — runs through the AES block. AES-CBC + HMAC-SHA256 requires
++     * a separate HMAC pass per record (2x the work). AES-GCM needs a
++     * software GHASH pass per record (polynomial multiply, roughly as
++     * slow as HMAC-SHA256 without PCLMUL/PMULL).
++     *
++     * This is a server-side allow-list. Server honors RFC 5246 client
++     * preference, so the client must also offer a CCM suite for it to
++     * be selected. Modern clients (Chrome, Firefox, mpv, ffplay) do.
++     *
++     * The list is 0-terminated; mbedTLS keeps a pointer to it, so it
++     * must have static storage duration.
++     */
++    /*
++     * Allow-list ordered by Ingenic HW-AES benefit:
++     *   1. AES-CBC-SHA256 — aes_alt.c accelerates bulk CBC via /dev/aes.
++     *      HMAC-SHA256 still runs in software.
++     *   2. AES-CCM — CCM = CBC-MAC + CTR. Acceleration requires
++     *      CCM_ALT (TODO). Currently software.
++     *   3. AES-GCM — GCM = CTR + GHASH. Acceleration requires GCM_ALT
++     *      (TODO). Currently software.
++     *   4. ChaCha20-Poly1305 (TLS 1.3) — software; candidate for MXU2.
++     *
++     * Server preference is advisory: RFC 5246 has the server honor
++     * CLIENT preference from the list of suites both sides allow.
++     * Modern GnuTLS and OpenSSL default priorities lead with GCM, so
++     * in practice GCM is what's negotiated with mpv/ffmpeg/browsers.
++     * Until CCM_ALT / GCM_ALT land, HW acceleration only kicks in for
++     * clients that explicitly prefer CBC.
++     */
++    /*
++     * Allow-list ordered by Ingenic HW benefit:
++     *   CBC-SHA256   → HW via aes_alt (whole-record CBC)
++     *   CCM          → HW via ccm_alt (CBC-MAC + bulk CTR)
++     *   GCM          → software (GCM_ALT TODO)
++     *   ChaCha20     → software (MXU2 candidate)
++     *
++     * Server advertises the intersection of its allow-list and the
++     * client's offer; RFC 5246 has the server honor the client's order.
++     * In practice mpv/GnuTLS leads with GCM in TLS 1.3, so GCM is what
++     * gets picked for those clients (no HW acceleration there yet).
++     * openssl-backed clients often include CCM early and pick it up.
++     */
++    static const int compy_ciphersuite_preference[] = {
++        /* TLS 1.2 ECDHE-ECDSA — CBC (HW) preferred, then CCM (HW), then GCM */
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CCM,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CCM,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++        /* TLS 1.2 ECDHE-RSA — CBC (HW) + GCM */
++        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
++        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
++        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++        /* TLS 1.2 plain RSA — CCM (HW) + GCM + CBC (HW) */
++        MBEDTLS_TLS_RSA_WITH_AES_128_CCM_8,
++        MBEDTLS_TLS_RSA_WITH_AES_128_CCM,
++        MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
++        MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA256,
++        MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA256,
++        /* TLS 1.3 — CCM (HW) preferred over GCM */
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
++        MBEDTLS_TLS1_3_AES_128_CCM_SHA256,
++        MBEDTLS_TLS1_3_AES_128_CCM_8_SHA256,
++        MBEDTLS_TLS1_3_AES_128_GCM_SHA256,
++        MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
++        MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
++#endif
++        0
++    };
++    mbedtls_ssl_conf_ciphersuites(&self->conf, compy_ciphersuite_preference);
++
+ #ifdef COMPY_MBEDTLS_LEGACY
+     mbedtls_ssl_conf_rng(&self->conf, mbedtls_ctr_drbg_random, &self->ctr_drbg);
+ #endif
+@@ -179,6 +260,16 @@ static Compy_CryptoTlsConn *mbed_accept(Compy_CryptoTlsCtx *ctx, int fd) {
+         }
+     }
+ 
++    /* Log the negotiated cipher so we can tell at a glance whether the
++     * HW-accelerated CBC path is in play for this connection. Per-
++     * connection overhead is trivial; this happens once per handshake. */
++    {
++        const char *name = mbedtls_ssl_get_ciphersuite(&conn->ssl);
++        const char *ver  = mbedtls_ssl_get_version(&conn->ssl);
++        if (name && ver)
++            fprintf(stderr, "compy_tls: %s / %s\n", ver, name);
++    }
++
+     tv = (struct timeval){0};
+     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+ 
