@@ -680,13 +680,6 @@ int mbedtls_ccm_finish(mbedtls_ccm_context *ctx,
     return MBEDTLS_ERR_CCM_BAD_INPUT;
 }
 
-#if defined(MBEDTLS_SELF_TEST) && defined(MBEDTLS_CCM_GCM_CAN_AES)
-int mbedtls_ccm_self_test(int verbose)
-{
-    (void)verbose;
-    /* Stub: upstream mbedtls runs RFC 3610 test vectors. Our HW path
-     * is validated end-to-end by TLS interop; self-test can be filled
-     * in later using the same vectors. */
-    return 0;
-}
-#endif
+/* mbedtls_ccm_self_test is provided by upstream ccm.c — its definition
+ * is not inside the MBEDTLS_CCM_ALT guard, so we must not duplicate it
+ * here or the link fails with a multiple-definition error. */

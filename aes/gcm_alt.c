@@ -627,12 +627,6 @@ int mbedtls_gcm_finish(mbedtls_gcm_context *ctx,
     return MBEDTLS_ERR_GCM_BAD_INPUT;
 }
 
-#if defined(MBEDTLS_SELF_TEST)
-int mbedtls_gcm_self_test(int verbose)
-{
-    (void)verbose;
-    /* Upstream runs NIST GCM test vectors here; deferred — end-to-end
-     * TLS interop exercises the same code paths. */
-    return 0;
-}
-#endif
+/* mbedtls_gcm_self_test is provided by upstream gcm.c — its definition
+ * is not inside the MBEDTLS_GCM_ALT guard, so we must not duplicate it
+ * here or the link fails with a multiple-definition error. */
