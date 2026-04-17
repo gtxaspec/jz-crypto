@@ -34,6 +34,15 @@ typedef struct mbedtls_gcm_context {
     uint64_t HL[16];
     uint64_t HH[16];
     int have_table;
+
+    /* Pre-allocated scratch buffers for the counter stream and
+     * keystream — sized for the largest TLS record (16 KB). Reusing
+     * them across calls eliminates the 2 malloc + 2 free per record
+     * that we otherwise pay, which is ~5% rsd CPU at 3 Mbps on T20. */
+    unsigned char *scratch_ctr;
+    unsigned char *scratch_ks;
 } mbedtls_gcm_context;
+
+#define MBEDTLS_GCM_ALT_SCRATCH_SIZE (16 * 1024 + 64)
 
 #endif /* MBEDTLS_GCM_ALT_H */

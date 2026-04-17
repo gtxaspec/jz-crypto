@@ -285,6 +285,9 @@ void mbedtls_ccm_free(mbedtls_ccm_context *ctx)
 {
     if (!ctx) return;
     mbedtls_aes_free(&ctx->aes_sw);
+    free(ctx->scratch_mac);
+    free(ctx->scratch_ctr);
+    free(ctx->scratch_ks);
     mbedtls_platform_zeroize(ctx, sizeof(*ctx));
 }
 
@@ -306,6 +309,22 @@ int mbedtls_ccm_setkey(mbedtls_ccm_context *ctx,
     /* Software expansion for the under-threshold path + Ctr_0. */
     ret = mbedtls_aes_setkey_enc(&ctx->aes_sw, key, keybits);
     if (ret != 0) return ret;
+
+    /* Pre-allocate the per-record scratch buffers once here. On re-key,
+     * reuse what we have. The sizes cover any TLS record up to 16 KB;
+     * larger inputs would return EFAULT below. */
+    if (!ctx->scratch_mac)
+        ctx->scratch_mac = malloc(MBEDTLS_CCM_ALT_SCRATCH_SIZE);
+    if (!ctx->scratch_ctr)
+        ctx->scratch_ctr = malloc(MBEDTLS_CCM_ALT_SCRATCH_SIZE);
+    if (!ctx->scratch_ks)
+        ctx->scratch_ks  = malloc(MBEDTLS_CCM_ALT_SCRATCH_SIZE);
+    if (!ctx->scratch_mac || !ctx->scratch_ctr || !ctx->scratch_ks) {
+        free(ctx->scratch_mac); ctx->scratch_mac = NULL;
+        free(ctx->scratch_ctr); ctx->scratch_ctr = NULL;
+        free(ctx->scratch_ks);  ctx->scratch_ks  = NULL;
+        return MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED;
+    }
 
     ctx->keybits  = (int)keybits;
     ctx->have_key = 1;
@@ -433,7 +452,6 @@ int mbedtls_ccm_encrypt_and_tag(mbedtls_ccm_context *ctx, size_t length,
                                 unsigned char *tag, size_t tag_len)
 {
     unsigned char mac[16], ctr0_enc[16], s0[16];
-    unsigned char *mac_buf = NULL, *ctr_blocks = NULL, *ks = NULL;
     size_t mac_len, n_ctr;
     int use_hw, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
     size_t i;
@@ -442,6 +460,11 @@ int mbedtls_ccm_encrypt_and_tag(mbedtls_ccm_context *ctx, size_t length,
     if (iv_len < 7 || iv_len > 13) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (tag_len < 4 || tag_len > 16 || (tag_len & 1)) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (ad_len >= 0xff00) return MBEDTLS_ERR_CCM_BAD_INPUT;
+    /* Enforce the 16 KB TLS record limit — our pre-allocated scratch
+     * buffers are sized exactly for that. A larger record would need a
+     * bigger SCRATCH_SIZE or a fallback malloc path; neither is needed
+     * for TLS record-layer consumers. */
+    if (length > 16 * 1024) return MBEDTLS_ERR_CCM_BAD_INPUT;
 
     /* Dispatch: small records stay in CPU entirely; larger records go
      * through /dev/aes. Threshold is driven by ioctl round-trip cost
@@ -450,45 +473,40 @@ int mbedtls_ccm_encrypt_and_tag(mbedtls_ccm_context *ctx, size_t length,
      * the ioctl for 16 bytes. */
     use_hw = ((int)length >= CCM_ALT_HW_MIN_SIZE) && ccm_hw_fd_get() >= 0;
 
-    /* Step 1-2: build MAC input, run CBC-MAC (HW or SW) */
-    mac_len = 16 + ((2 + ad_len + 15) & ~15) + ((length + 15) & ~15);
-    if (ad_len == 0) mac_len -= ((2 + ad_len + 15) & ~15);
-    mac_buf = calloc(1, mac_len + 32);
-    if (!mac_buf) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-    mac_len = build_mac_input(mac_buf, iv, iv_len, ad, ad_len,
+    /* Step 1-2: build MAC input in the pre-allocated buffer, run CBC-MAC */
+    memset(ctx->scratch_mac, 0, 32 + ((2 + ad_len + 15) & ~15) + ((length + 15) & ~15));
+    mac_len = build_mac_input(ctx->scratch_mac, iv, iv_len, ad, ad_len,
                               input, length, tag_len);
     if (use_hw) {
         if (hw_cbc_mac(ccm_hw_fd, ctx->hw_key, ctx->keybits,
-                       mac_buf, mac_len, mac) != 0) {
+                       ctx->scratch_mac, mac_len, mac) != 0) {
             ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
         }
     } else {
-        if (sw_cbc_mac(&ctx->aes_sw, mac_buf, mac_len, mac) != 0) {
+        if (sw_cbc_mac(&ctx->aes_sw, ctx->scratch_mac, mac_len, mac) != 0) {
             ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
         }
         if ((int)length < CCM_ALT_HW_MIN_SIZE)
             ccm_sw_small++;
     }
 
-    /* Step 3: counter stream */
+    /* Step 3: counter stream — reuse scratch_ctr / scratch_ks */
     n_ctr = (length + 15) / 16;
     if (n_ctr > 0) {
-        ctr_blocks = malloc(n_ctr * 16);
-        ks         = malloc(n_ctr * 16);
-        if (!ctr_blocks || !ks) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-        (void)build_ctr_blocks(ctr_blocks, iv, iv_len, length);
+        (void)build_ctr_blocks(ctx->scratch_ctr, iv, iv_len, length);
         if (use_hw) {
             if (hw_ecb_bulk(ccm_hw_fd, ctx->hw_key, ctx->keybits,
-                            ctr_blocks, n_ctr, ks) != 0) {
+                            ctx->scratch_ctr, n_ctr, ctx->scratch_ks) != 0) {
                 ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
             }
         } else {
-            if (sw_ecb_bulk(&ctx->aes_sw, ctr_blocks, n_ctr, ks) != 0) {
+            if (sw_ecb_bulk(&ctx->aes_sw, ctx->scratch_ctr, n_ctr,
+                            ctx->scratch_ks) != 0) {
                 ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
             }
         }
         for (i = 0; i < length; i++)
-            output[i] = input[i] ^ ks[i];
+            output[i] = input[i] ^ ctx->scratch_ks[i];
     }
 
     /* Step 5: Ctr_0 (always SW, single block) */
@@ -502,9 +520,6 @@ int mbedtls_ccm_encrypt_and_tag(mbedtls_ccm_context *ctx, size_t length,
 
     ret = 0;
 out:
-    free(mac_buf);
-    free(ctr_blocks);
-    free(ks);
     mbedtls_platform_zeroize(mac, sizeof(mac));
     mbedtls_platform_zeroize(s0, sizeof(s0));
     
@@ -518,7 +533,6 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
                              const unsigned char *tag, size_t tag_len)
 {
     unsigned char mac[16], ctr0_enc[16], expected_tag[16], s0[16];
-    unsigned char *mac_buf = NULL, *ctr_blocks = NULL, *ks = NULL;
     size_t mac_len, n_ctr;
     int use_hw, ret = MBEDTLS_ERR_CCM_BAD_INPUT;
     size_t i;
@@ -528,44 +542,40 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
     if (iv_len < 7 || iv_len > 13) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (tag_len < 4 || tag_len > 16 || (tag_len & 1)) return MBEDTLS_ERR_CCM_BAD_INPUT;
     if (ad_len >= 0xff00) return MBEDTLS_ERR_CCM_BAD_INPUT;
+    if (length > 16 * 1024) return MBEDTLS_ERR_CCM_BAD_INPUT;
 
     use_hw = ((int)length >= CCM_ALT_HW_MIN_SIZE) && ccm_hw_fd_get() >= 0;
 
     /* Decrypt ciphertext with the counter stream first */
     n_ctr = (length + 15) / 16;
     if (n_ctr > 0) {
-        ctr_blocks = malloc(n_ctr * 16);
-        ks         = malloc(n_ctr * 16);
-        if (!ctr_blocks || !ks) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-        (void)build_ctr_blocks(ctr_blocks, iv, iv_len, length);
+        (void)build_ctr_blocks(ctx->scratch_ctr, iv, iv_len, length);
         if (use_hw) {
             if (hw_ecb_bulk(ccm_hw_fd, ctx->hw_key, ctx->keybits,
-                            ctr_blocks, n_ctr, ks) != 0) {
+                            ctx->scratch_ctr, n_ctr, ctx->scratch_ks) != 0) {
                 ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
             }
         } else {
-            if (sw_ecb_bulk(&ctx->aes_sw, ctr_blocks, n_ctr, ks) != 0) {
+            if (sw_ecb_bulk(&ctx->aes_sw, ctx->scratch_ctr, n_ctr,
+                            ctx->scratch_ks) != 0) {
                 ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
             }
         }
         for (i = 0; i < length; i++)
-            output[i] = input[i] ^ ks[i];
+            output[i] = input[i] ^ ctx->scratch_ks[i];
     }
 
     /* Recompute MAC over (nonce || ad || decrypted plaintext) */
-    mac_len = 16 + ((2 + ad_len + 15) & ~15) + ((length + 15) & ~15);
-    if (ad_len == 0) mac_len -= ((2 + ad_len + 15) & ~15);
-    mac_buf = calloc(1, mac_len + 32);
-    if (!mac_buf) { ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out; }
-    mac_len = build_mac_input(mac_buf, iv, iv_len, ad, ad_len,
+    memset(ctx->scratch_mac, 0, 32 + ((2 + ad_len + 15) & ~15) + ((length + 15) & ~15));
+    mac_len = build_mac_input(ctx->scratch_mac, iv, iv_len, ad, ad_len,
                               output, length, tag_len);
     if (use_hw) {
         if (hw_cbc_mac(ccm_hw_fd, ctx->hw_key, ctx->keybits,
-                       mac_buf, mac_len, mac) != 0) {
+                       ctx->scratch_mac, mac_len, mac) != 0) {
             ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
         }
     } else {
-        if (sw_cbc_mac(&ctx->aes_sw, mac_buf, mac_len, mac) != 0) {
+        if (sw_cbc_mac(&ctx->aes_sw, ctx->scratch_mac, mac_len, mac) != 0) {
             ret = MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED; goto out;
         }
         if ((int)length < CCM_ALT_HW_MIN_SIZE)
@@ -593,12 +603,9 @@ int mbedtls_ccm_auth_decrypt(mbedtls_ccm_context *ctx, size_t length,
 
     ret = 0;
 out:
-    free(mac_buf);
-    free(ctr_blocks);
-    free(ks);
     mbedtls_platform_zeroize(mac, sizeof(mac));
     mbedtls_platform_zeroize(expected_tag, sizeof(expected_tag));
-    
+    mbedtls_platform_zeroize(s0, sizeof(s0));
     return ret;
 }
 

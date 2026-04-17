@@ -385,45 +385,38 @@ static int gcm_crypt_internal(mbedtls_gcm_context *ctx, size_t length,
                               const unsigned char *input, unsigned char *output)
 {
     unsigned char J0[16];
-    unsigned char *ctr_blocks = NULL, *ks = NULL;
     size_t n_ctr;
-    int use_hw, ret = 0;
+    int use_hw;
     size_t i;
 
-    gcm_derive_j0(ctx, iv, iv_len, J0);
+    (void)ad; (void)ad_len;            /* AAD handled by caller's GHASH */
 
     if (length == 0) return 0;
+    if (length > 16 * 1024) return -1; /* pre-allocated buffers cap */
+
+    gcm_derive_j0(ctx, iv, iv_len, J0);
 
     use_hw = ((int)length >= GCM_ALT_HW_MIN_SIZE) && gcm_hw_fd_get() >= 0;
 
     n_ctr = (length + 15) / 16;
-    ctr_blocks = malloc(n_ctr * 16);
-    ks         = malloc(n_ctr * 16);
-    if (!ctr_blocks || !ks) { ret = -1; goto out; }
-
-    build_ctr_blocks(ctr_blocks, J0, n_ctr);
+    build_ctr_blocks(ctx->scratch_ctr, J0, n_ctr);
 
     if (use_hw) {
         if (hw_ecb_bulk(gcm_hw_fd, ctx->hw_key, ctx->keybits,
-                        ctr_blocks, n_ctr, ks) != 0) {
-            ret = -1; goto out;
-        }
+                        ctx->scratch_ctr, n_ctr, ctx->scratch_ks) != 0)
+            return -1;
     } else {
-        if (sw_ecb_bulk(&ctx->aes_sw, ctr_blocks, n_ctr, ks) != 0) {
-            ret = -1; goto out;
-        }
+        if (sw_ecb_bulk(&ctx->aes_sw, ctx->scratch_ctr, n_ctr,
+                        ctx->scratch_ks) != 0)
+            return -1;
         if ((int)length < GCM_ALT_HW_MIN_SIZE)
             gcm_sw_small++;
     }
 
     for (i = 0; i < length; i++)
-        output[i] = input[i] ^ ks[i];
+        output[i] = input[i] ^ ctx->scratch_ks[i];
 
-out:
-    free(ctr_blocks);
-    free(ks);
-    (void)ad; (void)ad_len;            /* AAD handled by caller's GHASH */
-    return ret;
+    return 0;
 }
 
 /*
@@ -471,6 +464,8 @@ void mbedtls_gcm_free(mbedtls_gcm_context *ctx)
 {
     if (!ctx) return;
     mbedtls_aes_free(&ctx->aes_sw);
+    free(ctx->scratch_ctr);
+    free(ctx->scratch_ks);
     mbedtls_platform_zeroize(ctx, sizeof(*ctx));
 }
 
@@ -498,6 +493,18 @@ int mbedtls_gcm_setkey(mbedtls_gcm_context *ctx,
     /* Derive 4-bit GHASH tables (HL/HH). Eliminates the naive per-bit
      * loop at GHASH time. Cost: ~10 us on T20 (once per setkey). */
     gcm_gen_table(ctx);
+
+    /* Pre-allocate per-record scratch. Reused for every encrypt/decrypt
+     * in this connection — saves 2 malloc + 2 free per TLS record. */
+    if (!ctx->scratch_ctr)
+        ctx->scratch_ctr = malloc(MBEDTLS_GCM_ALT_SCRATCH_SIZE);
+    if (!ctx->scratch_ks)
+        ctx->scratch_ks  = malloc(MBEDTLS_GCM_ALT_SCRATCH_SIZE);
+    if (!ctx->scratch_ctr || !ctx->scratch_ks) {
+        free(ctx->scratch_ctr); ctx->scratch_ctr = NULL;
+        free(ctx->scratch_ks);  ctx->scratch_ks  = NULL;
+        return MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED;
+    }
 
     ctx->keybits  = (int)keybits;
     ctx->have_key = 1;
