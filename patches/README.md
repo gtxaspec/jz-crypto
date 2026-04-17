@@ -8,13 +8,15 @@ stabilizes — then some will be submitted as PRs to their home repos.
 ```
 patches/
   mbedtls/
-    install-alt.sh         # drop AES_ALT + CCM_ALT into an mbedtls source tree,
-                           # flip the config flags, update CMakeLists.
-                           # idempotent; run once per fresh mbedtls checkout.
+    install-alt.sh         # drop AES_ALT + CCM_ALT + GCM_ALT into an
+                           # mbedtls source tree, flip the config flags,
+                           # update CMakeLists. idempotent; run once per
+                           # fresh mbedtls checkout.
   compy/
     0001-*.patch           # TLS ciphersuite preference (HW-accelerated
-                           # ciphers first) + per-handshake cipher log.
-                           # apply with `git apply`.
+                           # ciphers listed first), explicit server-
+                           # preference order, + per-handshake cipher
+                           # log. apply with `git apply`.
 ```
 
 Typical integration for a standalone raptor build
@@ -52,11 +54,12 @@ ssh root@CAMERA 'insmod /tmp/jz-aes.ko && ls /dev/aes'
 
 Then run `rsd -d -f`. Look for:
 
-- `ccm_alt: using hardware AES engine (/dev/aes fd=N)` — first HW op
-- `compy_tls: TLSv1.3 / TLS1-3-AES-128-CCM-SHA256` — negotiated suite
-- `ccm_alt: N HW ops, X.XX MB through engine, M SW small-record bypasses`
-  — every 500 HW ops, confirms the engine is doing work and shows the
-  record-size split
+- `compy_tls: TLSv1.3 / TLS1-3-AES-128-GCM-SHA256` — negotiated suite
+- `gcm_alt: using hardware AES engine (/dev/aes fd=N)` (or `ccm_alt:`,
+  `aes_alt:` depending on which cipher the client picked)
+- Periodic `X HW ops, Y.YY MB through engine, Z SW small-record bypasses`
+  — confirms the engine is doing work and shows the record-size split
 
-If the negotiated cipher is GCM instead of CCM, the client's TLS stack
-doesn't prefer CCM. Currently GCM is software-only (GCM_ALT is TODO).
+All three AEAD paths (CBC, CCM, GCM) are now HW-accelerated. GCM uses
+software GHASH (4-bit table) plus HW AES-CTR — typical CPU split
+~15% rsd + 23% rvd on T20 @ 1080p3Mbps RTSPS.

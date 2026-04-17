@@ -1,8 +1,8 @@
 diff --git a/src/crypto/mbedtls.c b/src/crypto/mbedtls.c
-index 3388577..a43f4c4 100644
+index 3388577..6941303 100644
 --- a/src/crypto/mbedtls.c
 +++ b/src/crypto/mbedtls.c
-@@ -104,6 +104,87 @@ mbed_ctx_new(const char *cert_path, const char *key_path) {
+@@ -104,6 +104,97 @@ mbed_ctx_new(const char *cert_path, const char *key_path) {
          goto fail;
      }
  
@@ -86,11 +86,21 @@ index 3388577..a43f4c4 100644
 +        0
 +    };
 +    mbedtls_ssl_conf_ciphersuites(&self->conf, compy_ciphersuite_preference);
++    /*
++     * Force the server to pick from its own preference order instead of
++     * the client's. Default is documented as server-preference but
++     * empirically clients leading with GCM still get GCM picked over
++     * our server-preferred CCM — making this explicit is definitive.
++     */
++#if defined(MBEDTLS_SSL_SRV_RESPECT_CLIENT_PREFERENCE) || 1
++    mbedtls_ssl_conf_preference_order(&self->conf,
++                                      MBEDTLS_SSL_SRV_CIPHERSUITE_ORDER_SERVER);
++#endif
 +
  #ifdef COMPY_MBEDTLS_LEGACY
      mbedtls_ssl_conf_rng(&self->conf, mbedtls_ctr_drbg_random, &self->ctr_drbg);
  #endif
-@@ -179,6 +260,16 @@ static Compy_CryptoTlsConn *mbed_accept(Compy_CryptoTlsCtx *ctx, int fd) {
+@@ -179,6 +270,16 @@ static Compy_CryptoTlsConn *mbed_accept(Compy_CryptoTlsCtx *ctx, int fd) {
          }
      }
  
