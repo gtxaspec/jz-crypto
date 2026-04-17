@@ -1,0 +1,76 @@
+Ingenic JZ AES Hardware Accelerator
+====================================
+
+Out-of-tree kernel module + mbedTLS AES_ALT implementation for
+hardware AES-128/192/256 ECB/CBC on Ingenic T-series SoCs.
+
+Status: TESTED & WORKING on T31, but not deployed in firmware.
+        On T31, the per-record overhead (syscall + byte-swap + DMA cache sync)
+        negates the hardware speed advantage at typical RTSPS bitrates (~4Mbps).
+        Software AES in mbedTLS is faster for small TLS records on a 1.4GHz MIPS.
+
+When to revisit:
+  - T32/T33 support: ASCR bit 12 (LE mode) eliminates the byte-swap overhead.
+    This should make hardware AES clearly faster. The driver already has
+    PRJ007/PRJ008 ifdefs and sets LE bits unconditionally.
+  - High client count: 4+ concurrent RTSPS streams where CPU saturation matters.
+  - Hash engine: Adding MBEDTLS_SHA256_ALT with the Ingenic hash engine would
+    accelerate HMAC-SHA256 (the other half of TLS-CBC overhead).
+  - Higher bitrates: 8Mbps+ streams where TLS records are larger.
+
+Files:
+  jz-aes.c        Kernel module — DMA AES, per-fd sessions, hw_mutex,
+                   key caching, BSWAP flag, combined IOCTL_AES_DO.
+                   Supports T10-T31 (tested), T40/T41, T32/T33 (ifdefs).
+                   Kernels: 3.10, 4.4, 5.15 (DMA alloc compat macros).
+
+  jz-aes.h        Shared header — register defs for PRJ007 + PRJ008 layouts,
+                   ioctl interface, AES_FLAG_BSWAP.
+
+  aes_alt.c       mbedTLS MBEDTLS_AES_ALT implementation.
+                   Software AES for ECB/CTR/CFB/OFB (compact S-box, no T-tables).
+                   Hardware AES for CBC via /dev/aes with IOCTL_AES_DO + BSWAP.
+                   XTS support (required by mbedTLS cipher_wrap).
+                   Logs "using hardware AES engine" or "using software AES" once.
+
+  aes_alt.h       Custom mbedtls_aes_context + mbedtls_aes_xts_context.
+
+  test_aes.c      Driver test — roundtrip, concurrent sessions, throughput bench.
+  test_aes.h      Userspace ioctl/struct definitions.
+  test_alt.c      mbedTLS alt test — NIST vectors, software vs hardware bench.
+  test_endian.c   Endianness probe — determined key=BE, data_swap=1 for T31.
+  test_le_bit.c   ASCR bit 12 probe — confirmed not present on T31.
+
+  Makefile         Builds module against thingino-linux + standalone toolchain.
+
+  mbedtls/         Local stubs for standalone alt test compilation.
+
+Buildroot integration (not active, ready to re-enable):
+  In package/thingino-mbedtls/mbedtls-override.mk, add:
+
+    define MBEDTLS_ENABLE_JZ_AES_ALT
+        $(SED) "s://#define MBEDTLS_AES_ALT:#define MBEDTLS_AES_ALT:" \
+            $(@D)/include/mbedtls/mbedtls_config.h
+        cp $(BR2_EXTERNAL_THINGINO_PATH)/path/to/aes_alt.h $(@D)/include/mbedtls/aes_alt.h
+        cp $(BR2_EXTERNAL_THINGINO_PATH)/path/to/aes_alt.c $(@D)/library/aes_alt.c
+        $(SED) '/^set(src_crypto/a\    aes_alt.c' $(@D)/library/CMakeLists.txt
+    endef
+    MBEDTLS_PRE_CONFIGURE_HOOKS += MBEDTLS_ENABLE_JZ_AES_ALT
+
+  In compy/src/crypto/mbedtls.c, add (inside #ifdef MBEDTLS_AES_ALT):
+    - mbedtls_ssl_conf_max_tls_version() to TLS 1.2
+    - mbedtls_ssl_conf_ciphersuites() with AES-128-CBC suites
+    - Include ECDHE_ECDSA suites (device cert is EC)
+
+Benchmark results (T31 @ 1.4GHz, 2 RTSPS viewers):
+  Software AES (TLS 1.2 CBC): RSD ~7-10% CPU
+  Hardware AES (TLS 1.2 CBC): RSD ~11-12% CPU  (overhead > savings)
+  Software AES (TLS 1.3 GCM): RSD ~9% CPU      (default, no AES_ALT)
+
+  Raw hardware throughput (test_aes benchmark):
+    ECB: 25-28 MB/s, CBC: 18-27 MB/s
+
+  mbedTLS alt benchmark (test_alt, 256KB):
+    Software CBC encrypt: 3.5 MB/s,  decrypt: 0.2 MB/s
+    Hardware CBC encrypt: 14.5 MB/s, decrypt: 21.1 MB/s
+    (Hardware wins on bulk, loses on per-TLS-record due to overhead)

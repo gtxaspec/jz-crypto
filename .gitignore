@@ -1,0 +1,17 @@
+# Build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Compiled test binaries
+aes/test_aes
+aes/test_alt
+aes/test_endian
+aes/test_le_bit
+hash/test_hash
